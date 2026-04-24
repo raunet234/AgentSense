@@ -172,7 +172,7 @@ export default function AgentChat() {
         {loading && (
           <div className="flex justify-start">
             <div className="bg-gray-900 border border-gray-800 rounded-2xl px-4 py-3 text-sm text-gray-500">
-              Signing payment and fetching content via Circle Nanopayments…
+              {mode === "paid" ? "Signing payment and fetching content via Circle Nanopayments…" : "Fetching content with ad-supported access…"}
             </div>
           </div>
         )}
