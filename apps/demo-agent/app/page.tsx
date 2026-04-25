@@ -46,18 +46,22 @@ export default function AgentChat() {
         body: JSON.stringify({ question, mode }),
       });
       const data = await res.json();
-      setMessages((m) => [
-        ...m,
-        {
-          role: "agent",
-          text: data.answer,
-          paid: data.paid,
-          amountPaid: data.amountPaid,
-          publisher: data.publisher,
-          txHash: data.txHash,
-          sponsored: data.sponsored,
-        },
-      ]);
+      if (!res.ok) {
+        setMessages((m) => [...m, { role: "agent", text: data.error ?? "Payment failed." }]);
+      } else {
+        setMessages((m) => [
+          ...m,
+          {
+            role: "agent",
+            text: data.answer,
+            paid: data.paid,
+            amountPaid: data.amountPaid,
+            publisher: data.publisher,
+            txHash: data.txHash,
+            sponsored: data.sponsored,
+          },
+        ]);
+      }
     } catch {
       setMessages((m) => [...m, { role: "agent", text: "Error fetching content." }]);
     } finally {

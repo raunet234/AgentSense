@@ -22,7 +22,15 @@ export async function POST(req: NextRequest) {
   const { url, publisher } = resolveEndpoint(question);
   console.log(`[Agent] → ${url}`);
 
-  const result = await agentFetch(url, mode);
+  let result;
+  try {
+    result = await agentFetch(url, mode);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[Agent] agentFetch failed (mode: ${mode}):`, msg);
+    return Response.json({ error: `Payment failed: ${msg}` }, { status: 502 });
+  }
+
   const content = result.content as {
     title: string;
     body: string;
