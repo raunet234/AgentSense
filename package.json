@@ -1,0 +1,23 @@
+{
+  "name": "agentsense",
+  "private": true,
+  "packageManager": "npm@10.0.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "dev:platform": "turbo run dev --filter=platform",
+    "dev:publisher": "turbo run dev --filter=demo-publisher",
+    "dev:agent": "turbo run dev --filter=demo-agent",
+    "setup:wallets": "tsx scripts/setup-wallets.ts"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.3",
+    "typescript": "^5.6.3",
+    "tsx": "^4.19.2",
+    "@circle-fin/developer-controlled-wallets": "^4.2.0"
+  }
+}
