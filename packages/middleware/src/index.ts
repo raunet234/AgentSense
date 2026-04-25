@@ -1,5 +1,14 @@
 import { BatchFacilitatorClient } from "@circle-fin/x402-batching/server";
 
+// Matches the internal PaymentPayload type expected by BatchFacilitatorClient
+type PaymentPayload = {
+  x402Version: number;
+  resource?: { url: string; description: string; mimeType: string };
+  payload: Record<string, unknown>;
+  accepted?: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
 const AGENT_USER_AGENTS = ["bot", "agent", "claude", "gpt", "llm", "crawler", "spider"];
 
 // USDC on Arc Testnet (confirmed from Circle docs)
@@ -25,6 +34,66 @@ function extractKeywords(req: Request): string[] {
   return [...new Set([...q.split(/\s+/), ...pathParts])].filter(Boolean);
 }
 
+// Cache verifyingContract per facilitator URL (needed for GatewayWalletBatched scheme)
+const verifyingContractCache = new Map<string, string>();
+
+async function getVerifyingContract(facilitatorUrl: string): Promise<string | null> {
+  if (verifyingContractCache.has(facilitatorUrl)) {
+    return verifyingContractCache.get(facilitatorUrl)!;
+  }
+  try {
+    const facilitator = new BatchFacilitatorClient({ url: facilitatorUrl });
+    const supported = await facilitator.getSupported();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const kind = (supported.kinds as any[])?.find(
+      (k) => k.network === "eip155:5042002" && k.extra?.verifyingContract
+    );
+    if (kind?.extra?.verifyingContract) {
+      verifyingContractCache.set(facilitatorUrl, kind.extra.verifyingContract as string);
+      return kind.extra.verifyingContract as string;
+    }
+  } catch (err) {
+    console.error("[agentGate] getSupported failed:", err);
+  }
+  return null;
+}
+
+function buildPaymentRequirements(config: AgentGateConfig, verifyingContract: string) {
+  return {
+    scheme: "exact",
+    network: "eip155:5042002",
+    asset: ARC_USDC_ADDRESS,
+    amount: String(Math.round(config.pricePerQuery * 1_000_000)),
+    payTo: config.wallet,
+    maxTimeoutSeconds: 345600,
+    extra: {
+      name: "GatewayWalletBatched",
+      version: "1",
+      verifyingContract,
+    },
+  };
+}
+
+function makePaymentRequiredResponse(
+  req: Request,
+  paymentRequirements: ReturnType<typeof buildPaymentRequirements>,
+  body: object = {}
+): Response {
+  const paymentRequired = {
+    x402Version: 2,
+    resource: { url: req.url, description: "Paid publisher content", mimeType: "application/json" },
+    accepts: [paymentRequirements],
+  };
+  const paymentRequiredHeader = Buffer.from(JSON.stringify(paymentRequired)).toString("base64");
+  return new Response(JSON.stringify(body), {
+    status: 402,
+    headers: {
+      "PAYMENT-REQUIRED": paymentRequiredHeader,
+      "Content-Type": "application/json",
+    },
+  });
+}
+
 export function agentGate(
   config: AgentGateConfig,
   handler: (req: Request) => Promise<unknown>
@@ -40,16 +109,6 @@ export function agentGate(
     const agentWallet = req.headers.get("x-agent-wallet") ?? "unknown";
     const adPreference = req.headers.get("x-ad-preference");
     const paymentSignature = req.headers.get("payment-signature");
-    const amountRequired = Math.round(config.pricePerQuery * 1_000_000); // USDC 6 decimals
-
-    const paymentRequirements = {
-      scheme: "exact",
-      network: "eip155:5042002",
-      amount: String(amountRequired),
-      asset: ARC_USDC_ADDRESS,
-      payTo: config.wallet,
-      maxTimeoutSeconds: 300,
-    };
 
     // ── Path 1: Free with ads ────────────────────────────────────────────────
     if (adPreference === "accept") {
@@ -88,51 +147,51 @@ export function agentGate(
     }
 
     // ── Path 2: Paid ad-free ─────────────────────────────────────────────────
-    // Triggered by X-Ad-Preference: skip OR payment-signature present
+    // Triggered by x-ad-preference: skip OR payment-signature present
     if (adPreference === "skip" || paymentSignature) {
+      const verifyingContract = await getVerifyingContract(config.facilitatorUrl);
+      if (!verifyingContract) {
+        console.error("[agentGate] No verifyingContract available from facilitator");
+        return Response.json({ error: "Payment network unavailable" }, { status: 503 });
+      }
+      const paymentRequirements = buildPaymentRequirements(config, verifyingContract);
+
       if (!paymentSignature) {
-        // Agent wants to pay but hasn't sent payment yet — standard x402 challenge
+        // Agent wants to pay but hasn't sent payment yet — 402 challenge with PAYMENT-REQUIRED header
         console.log("[agentGate] Ad-skip preference, no payment signature — returning 402");
-        return Response.json(
-          { accepts: [paymentRequirements], error: "Payment required" },
-          { status: 402 }
-        );
+        return makePaymentRequiredResponse(req, paymentRequirements);
       }
 
-      // Parse and settle payment
-      let paymentPayload: { x402Version: number; payload: Record<string, unknown> };
+      // Parse payment payload from base64 header
+      let paymentPayload: PaymentPayload;
       try {
-        paymentPayload = JSON.parse(Buffer.from(paymentSignature, "base64").toString("utf-8"));
+        paymentPayload = JSON.parse(Buffer.from(paymentSignature, "base64").toString("utf-8")) as PaymentPayload;
       } catch {
-        return Response.json(
-          { accepts: [paymentRequirements], error: "Invalid payment-signature header" },
-          { status: 402 }
-        );
+        return Response.json({ error: "Invalid payment-signature header" }, { status: 402 });
       }
 
-      console.log("[agentGate] Settling payment via Circle BatchFacilitatorClient...");
+      console.log("[agentGate] Verifying + settling payment via Circle BatchFacilitatorClient...");
       let txHash = "0xpending";
       try {
         const facilitator = new BatchFacilitatorClient({ url: config.facilitatorUrl });
+        const verifyResult = await facilitator.verify(paymentPayload, paymentRequirements);
+        if (!verifyResult.isValid) {
+          console.error(`[agentGate] Payment verification failed: ${verifyResult.invalidReason}`);
+          return makePaymentRequiredResponse(req, paymentRequirements);
+        }
         const settleResult = await facilitator.settle(paymentPayload, paymentRequirements);
         if (!settleResult.success) {
           console.error(`[agentGate] Settlement rejected: ${settleResult.errorReason}`);
-          return Response.json(
-            { accepts: [paymentRequirements], error: "Payment settlement rejected" },
-            { status: 402 }
-          );
+          return Response.json({ error: "Payment settlement rejected" }, { status: 402 });
         }
         txHash = settleResult.transaction;
         console.log(`[agentGate] Settlement complete — txHash: ${txHash}`);
       } catch (err) {
         console.error("[agentGate] Settlement failed:", err);
-        return Response.json(
-          { accepts: [paymentRequirements], error: "Payment settlement failed" },
-          { status: 402 }
-        );
+        return Response.json({ error: "Payment settlement failed" }, { status: 402 });
       }
 
-      // Auction with adMode: false — no ad injection
+      // Record to platform auction (adMode: false)
       const keywords = extractKeywords(req);
       try {
         await fetch(`${config.platformUrl}/api/auction`, {
@@ -153,15 +212,26 @@ export function agentGate(
       }
 
       const content = await handler(req);
-      return Response.json(content);
+      // Set PAYMENT-RESPONSE header so GatewayClient can read the txHash and compute formattedAmount
+      const paymentResponseHeader = Buffer.from(
+        JSON.stringify({ success: true, transaction: txHash })
+      ).toString("base64");
+      return new Response(JSON.stringify(content), {
+        status: 200,
+        headers: {
+          "PAYMENT-RESPONSE": paymentResponseHeader,
+          "Content-Type": "application/json",
+        },
+      });
     }
 
     // ── Path 3: No preference — return 402 with both options ─────────────────
     console.log(`[agentGate] Agent detected, no preference — returning 402 with options (wallet: ${agentWallet})`);
-    return Response.json(
-      {
+    const verifyingContract = await getVerifyingContract(config.facilitatorUrl);
+    if (verifyingContract) {
+      const paymentRequirements = buildPaymentRequirements(config, verifyingContract);
+      return makePaymentRequiredResponse(req, paymentRequirements, {
         error: "Agent detected — choose your access method",
-        // top-level accepts for x402-compatible clients (e.g. GatewayClient)
         accepts: [paymentRequirements],
         options: {
           freeWithAds: {
@@ -172,6 +242,19 @@ export function agentGate(
             description: "Pay 0.01 USDC for clean content with no ads.",
             action: "Retry with payment-signature header (Circle Nanopayments)",
             paymentRequirements,
+          },
+        },
+      });
+    }
+
+    // Fallback: no verifyingContract, offer ad path only
+    return Response.json(
+      {
+        error: "Agent detected — choose your access method",
+        options: {
+          freeWithAds: {
+            description: "Get content for free. A sponsored message will be included in the response.",
+            action: "Retry with header X-Ad-Preference: accept",
           },
         },
       },

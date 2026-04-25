@@ -46,7 +46,7 @@ export async function agentFetch(
   // paid mode — GatewayClient handles 402 → sign EIP-3009 → retry
   const client = getClient();
   console.log(`[agentFetch] Fetching ${url} via Circle Nanopayments (paid)`);
-  const result = await client.pay(url);
+  const result = await client.pay(url, { headers: { "x-agent-id": "demo-agent" } });
   console.log(`[agentFetch] Paid ${result.formattedAmount} USDC, txHash: ${result.transaction}`);
   return {
     content: result.data,
